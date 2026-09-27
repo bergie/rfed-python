@@ -404,14 +404,13 @@ class RFedClient:
 
         SEND is fire-and-forget — there is no acceptance response. Call
         :meth:`subscribe` again to refresh the stamp cost if publishes seem
-        dropped (the node silently rejects under-stamped blobs). Payloads
-        within the link MDU (:data:`~rfed.constants.PUBLISH_DATA_MAX`,
-        431 B at the default 500 B MTU) go out as a single DATA packet; larger
-        payloads are sent as a Resource over a link to the publish destination
-        (the node accepts both paths). For application-specific inner
-        formats that skip the LXMF envelope (e.g. Dacar's compact Delta
-        format, §11.1), build the ``rfed_payload`` yourself and send it via
-        :meth:`send_publish`.
+        dropped (the node silently rejects under-stamped blobs). Payloads up
+        to :data:`~rfed.constants.PUBLISH_DATA_MAX` go out as a single DATA
+        packet; larger payloads are sent as a Resource over a link to the
+        publish destination (the node accepts both paths). For application-
+        specific inner formats that skip the LXMF envelope (e.g. Dacar's
+        compact Delta format, §11.1), build the ``rfed_payload`` yourself and
+        send it via :meth:`send_publish`.
         """
         channel = self._channel(channel_name)
         sender_delivery_hash = delivery_hash_for(self.identity)

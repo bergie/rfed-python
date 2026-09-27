@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-09-28
+
 ### Fixed
 - `PUBLISH_DATA_MAX` reduced 431 → 384: the historical value was derived
   from the *link* MDU, but the DATA publish path sends a **plain** packet to

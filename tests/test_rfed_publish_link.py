@@ -6,8 +6,8 @@ fire-and-forget DATA packets *and* link requests carrying oversized payloads
 as an :class:`RNS.Resource`. The client therefore selects the transport by
 size:
 
-  * payload ≤ ``PUBLISH_DATA_MAX`` (431 B) — direct DATA packet, no link
-  * payload >  ``PUBLISH_DATA_MAX``        — link + Resource, awaited to
+  * payload ≤ ``PUBLISH_DATA_MAX``       — direct DATA packet, no link
+  * payload >  ``PUBLISH_DATA_MAX``      — link + Resource, awaited to
     ``COMPLETE`` (the advertisement alone does not deliver the payload)
 """
 
