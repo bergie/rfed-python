@@ -54,12 +54,21 @@ UNSUBSCRIBE_PATH = "/rfed/unsubscribe"
 #: ``/rfed/pull`` request path.
 PULL_PATH = "/rfed/pull"
 
-#: Maximum publish payload size sent as a single fire-and-forget DATA packet:
-#: the link MDU at the default 500 B RNS MTU (500 − 69 B link overhead).
+#: Maximum publish payload size sent as a single fire-and-forget DATA packet.
 #: Anything larger must go as a Resource over a link to the publish
 #: destination — the node ingests both paths identically. Mirrors
 #: ``@reticulum/rfed``'s ``PUBLISH_DATA_MAX``.
-PUBLISH_DATA_MAX = 431
+#:
+#: The value is the largest payload that actually packs into one plain
+#: tokenized destination packet at the default 500 B RNS MTU. The Token
+#: envelope (ephemeral pubkey 32 ‖ iv 16 ‖ hmac 32) plus the packet header
+#: and destination hash add 99 bytes over the PKCS7-padded payload, so
+#: ``raw = pad16(payload) + 99``: a 431-byte payload packs to 531 bytes and
+#: raises "Packet size of 531 exceeds MTU of 500 bytes" at pack time. The
+#: exact ceiling is 399 bytes (``pad16(399) = 400``, raw 499); 384 is the
+#: block-aligned value kept here for safety margin. (The historical 431 was
+#: derived from the *link* MDU, but plain publishes bypass links entirely.)
+PUBLISH_DATA_MAX = 384
 
 __all__ = [
     "MAGIC_RTID",

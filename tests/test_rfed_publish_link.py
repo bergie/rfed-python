@@ -11,6 +11,7 @@ size:
     ``COMPLETE`` (the advertisement alone does not deliver the payload)
 """
 
+import os
 import unittest
 from unittest.mock import patch, MagicMock
 import RNS
@@ -190,3 +191,47 @@ class TestPublishResourceTransport(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestPublishDataMaxPacking(unittest.TestCase):
+    """``PUBLISH_DATA_MAX`` must fit one plain tokenized packet (regression).
+
+    The historical value (431) was derived from the *link* MDU, but the DATA
+    path sends a plain packet to the destination — the Token envelope
+    (ephemeral pubkey 32 ‖ iv 16 ‖ hmac 32) plus the packet header and
+    destination hash add 99 bytes over the PKCS7-padded payload, so a
+    431-byte payload packs to 531 bytes and raised "Packet size of 531
+    exceeds MTU of 500 bytes" at pack time. The exact ceiling is 399 bytes
+    (``pad16(399) = 400``, raw 499); the constant keeps a block-aligned
+    margin below that.
+    """
+
+    def setUp(self):
+        """Boot a headless Reticulum and build the publish destination."""
+        import tempfile
+
+        import RNS
+
+        if RNS.Reticulum.get_instance() is None:
+            cfg = tempfile.mkdtemp(prefix="rfed-pack-")
+            with open(os.path.join(cfg, "config"), "w") as fh:
+                fh.write(
+                    "[reticulum]\nenable_transport = False\n"
+                    "share_instance = No\n\n[interfaces]\n"
+                )
+            RNS.Reticulum(cfg)
+        self.dest = RNS.Destination(
+            RNS.Identity(), RNS.Destination.OUT, RNS.Destination.SINGLE,
+            "rfed", "channel", "publish",
+        )
+
+    def test_data_max_packs_under_mtu(self):
+        """A PUBLISH_DATA_MAX payload packs into one packet under the MTU."""
+        packet = RNS.Packet(self.dest, b"x" * PUBLISH_DATA_MAX)
+        packet.pack()
+        self.assertLessEqual(len(packet.raw), RNS.Reticulum.MTU)
+
+    def test_old_431_value_exceeds_mtu(self):
+        """The historical 431-byte value really did not fit (pins the math)."""
+        with self.assertRaises(Exception):
+            RNS.Packet(self.dest, b"x" * 431).pack()

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `PUBLISH_DATA_MAX` reduced 431 → 384: the historical value was derived
+  from the *link* MDU, but the DATA publish path sends a **plain** packet to
+  the destination, whose Token envelope (ephemeral pubkey 32 ‖ iv 16 ‖
+  hmac 32) plus header and destination hash add 99 bytes over the
+  PKCS7-padded payload — a 431-byte publish packed to 531 bytes and raised
+  "Packet size of 531 exceeds MTU of 500 bytes" at pack time. The exact
+  ceiling is 399 bytes; 384 keeps a block-aligned margin. Publishes of
+  385–431 bytes now correctly take the Resource path.
+
 ## [0.1.1] - 2026-09-22
 
 ### Changed
