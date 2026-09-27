@@ -6,8 +6,8 @@ the node's single identity:
 
   - ``rfed.channel.subscribe`` — ``/rfed/subscribe`` request (caches stamp cost)
   - ``rfed.channel.unsubscribe`` — ``/rfed/unsubscribe`` request
-  - ``rfed.channel.publish``   — fire-and-forget publish (a single DATA packet,
-    or a Resource over a link for payloads beyond the link MDU)
+  - ``rfed.channel.publish``   — fire-and-forget publish (a single DATA
+    packet, or a Resource over a link for oversized payloads)
   - ``rfed.channel.pull``      — ``/rfed/pull`` paging (caller-identified)
 
 Delivery arrives on the client's own inbound ``rfed.delivery`` destination as a
@@ -435,12 +435,11 @@ class RFedClient:
         message envelope (e.g. Dacar's compact Delta format, §11.1) — build
         the payload with the application's channel codec and send it here.
 
-        Payloads up to the link MDU
-        (:data:`~rfed.constants.PUBLISH_DATA_MAX`, 431 B at the default
-        500 B MTU) go out as a single fire-and-forget DATA packet. Anything
-        larger would be fragmented into packets the node drops, so it is sent
-        as a Resource over a link to the publish destination instead — the
-        node ingests both paths identically (matching the Rust reference and
+        Payloads up to :data:`~rfed.constants.PUBLISH_DATA_MAX` go out as a
+        single fire-and-forget DATA packet. Anything larger would be
+        fragmented into packets the node drops, so it is sent as a Resource
+        over a link to the publish destination instead — the node ingests
+        both paths identically (matching the Rust reference and
         ``@reticulum/rfed`` 0.8.2).
 
         SEND is fire-and-forget for the DATA path — there is no acceptance
