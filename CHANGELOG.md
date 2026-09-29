@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `unwrap_channel_message` now enforces the channel prelude **key binding**
+  (``RFed/SPEC.md``, introduced upstream 2026-09-27): the prelude sender key's
+  own ``lxmf.delivery`` destination hash must equal the ``source_hash`` taken
+  verbatim from the LXMF tail, checked **before** the key is remembered via
+  ``RNS.Identity.remember``; a mismatching post is rejected (``ValueError``)
+  and nothing is cached. Previously the prelude key was remembered
+  unconditionally — anyone who knows the channel name (the channel private key
+  is derived from it) could overwrite a contact's cached key by posting with a
+  claimed ``source_hash``. Added ``tests/test_rfed_blob.py`` covering the
+  binding rejection (nothing remembered), a self-consistent forgery that
+  passes the binding but fails the signature check, and the existing
+  round-trip/decryption/magic rejections.
+
 ## [0.1.2] - 2026-09-28
 
 ### Fixed

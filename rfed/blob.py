@@ -14,9 +14,12 @@ Layered wire format (``RFed/SPEC.md`` "CANONICAL WIRE FORMAT")::
 
 ``source_hash`` is the sender's ``lxmf.delivery`` *destination* hash —
 ``truncated_hash(name_hash("lxmf.delivery") ‖ identity_hash)`` — NOT the bare
-identity hash. Integrity is the LXMF Ed25519 signature; cache poisoning is
-impossible because reaching the EC-decrypt step already required the channel
-private key (i.e. an authorised subscriber).
+identity hash. Integrity is the LXMF Ed25519 signature. The channel private
+key alone does **not** protect Reticulum's known-destinations cache — it is
+derived from the channel name, so anyone who knows the name holds it — so
+receivers MUST verify the prelude key binds to ``source_hash`` (its
+``lxmf.delivery`` destination hash equals ``source_hash``) before remembering
+it (``RFed/SPEC.md``, "Key binding").
 
 Applications may carry other inner formats instead of the LXMF tail: rfed
 treats ``inner_blob`` opaquely, so the plaintext after the RTID prelude is a
@@ -166,12 +169,18 @@ def unwrap_channel_message(
     Inverse of :func:`wrap_channel_message`: EC-decrypts with the channel
     identity, verifies the RTID magic, extracts the embedded sender public key,
     and feeds the reconstructed LXMF wire block to
-    :meth:`LxmfMessage.deserialize`. The sender identity is cached via
+    :meth:`LxmfMessage.deserialize`. The prelude key is **bound** to the
+    message before anything is remembered: the key's own ``lxmf.delivery``
+    destination hash must equal the ``source_hash`` taken verbatim from the
+    LXMF tail, or the post is rejected and nothing is cached (SPEC "Key
+    binding" — without it, anyone who knows the channel name could overwrite
+    a contact's cached key). The sender identity is then cached via
     :func:`RNS.Identity.remember` so subsequent messages from the same sender
     validate without the prelude (best-effort).
 
-    The returned ``signature_valid`` is **the** integrity check: a forged
-    ``sender_identity_pub`` produces a signature mismatch.
+    The returned ``signature_valid`` is then the integrity check of the
+    accepted post: a forged ``sender_identity_pub`` produces a signature
+    mismatch.
     """
     plaintext = channel_identity.decrypt(bytes(inner_blob))
     if plaintext is None:
@@ -198,6 +207,16 @@ def unwrap_channel_message(
 
     sender_identity = RNS.Identity(create_keys=False)
     sender_identity.load_public_key(sender_pub)
+
+    # Key binding (MUST, before remembering): the prelude key's own
+    # lxmf.delivery destination hash must equal the source_hash claimed in
+    # the LXMF tail. On mismatch reject the post and remember nothing.
+    sender_delivery_hash = delivery_hash_for(sender_identity)
+    if sender_delivery_hash != message.source_hash:
+        raise ValueError(
+            "rfed prelude key binding failed: sender's lxmf.delivery hash "
+            "does not match the LXMF source_hash"
+        )
 
     # Cache the sender identity so future messages validate without the prelude.
     # Best-effort: decode must still succeed without it.
