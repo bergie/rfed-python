@@ -1,14 +1,17 @@
-"""rfed channel proof-of-work stamp contract.
+"""rfed channel proof-of-work stamp contract (RFed §4.2).
 
-A rfed SEND payload ends with an optional 32-byte proof-of-work stamp bound to
+A channel post travels with an optional 32-byte proof-of-work stamp made over
 the bytes it accompanies. The stamp material and value semantics are fixed by
-``RFed/SPEC.md`` "PoW STAMP CONTRACT"::
+the RFed standard (§4.2)::
 
-    material     = channel_hash(16) ‖ inner_blob      # payload[..len-STAMP_SIZE]
+    material     = channel_hash(16) ‖ post          # the post is the inner blob
     transient_id = SHA-256(material)
-    workblock    = LXStamper::stamp_workblock(transient_id, STAMP_EXPAND_ROUNDS=16)
+    workblock    = LXStamper::stamp_workblock(transient_id, expand_rounds = 16)
     value        = leading_zero_bits(SHA-256(workblock ‖ stamp))
-    valid        = value >= stamp_cost
+    valid        = value >= cost - flexibility      # the caller's tier (§10)
+
+The post's id is the first 16 bytes of SHA-256(material), so it is the same at
+every node (§4.2).
 
 The workblock, stamp generation, and validation semantics are the **standard
 LXMF** ones — byte-compatible with Python LXMF's ``LXMF.LXStamper`` and
@@ -33,8 +36,11 @@ interoperability.
    no longer valid (nor are ours on unfixed Rust nodes) — a protocol-level
    change, not an API one.
 
-``stamp_cost`` is owned by the ``/rfed/subscribe`` reply: a cost of ``0`` (or
-``None``) means stamping is disabled and no stamp is required or appended.
+``stamp_cost`` is owned by the node's announce (§2): the cost of a post in the
+default tier, ``nil`` when the node asks none. A missing stamp is worth 0, so
+where the cost less the flexibility is 0 or less no stamp is needed at all
+(§4.2). A device refused with ``stamp_invalid`` asks the network for the
+node's announce before it stamps another post: the cost may have changed.
 """
 
 from __future__ import annotations
@@ -92,15 +98,15 @@ def stamp_workblock(material: bytes, expand_rounds: int = STAMP_EXPAND_ROUNDS) -
 
 
 def channel_stamp_workblock(
-    channel_hash: bytes, inner_blob: bytes, rounds: int = STAMP_EXPAND_ROUNDS
+    channel_hash: bytes, post: bytes, rounds: int = STAMP_EXPAND_ROUNDS
 ) -> Tuple[bytes, bytes]:
     """Compute the transient id and workblock for a channel stamp.
 
-    ``transient_id = SHA-256(channel_hash ‖ inner_blob)``; the workblock is the
+    ``transient_id = SHA-256(channel_hash ‖ post)``; the workblock is the
     standard LXMF memory-hard HKDF expansion of the transient id
     (:func:`stamp_workblock`) at rfed's expansion rounds.
     """
-    material = bytes(channel_hash) + bytes(inner_blob)
+    material = bytes(channel_hash) + bytes(post)
     transient_id = RNS.Identity.full_hash(material)
     return transient_id, stamp_workblock(transient_id, rounds)
 
@@ -123,7 +129,7 @@ def stamp_valid(stamp: bytes, target_cost: int, workblock: bytes) -> bool:
 
 
 def generate_channel_stamp(
-    channel_hash: bytes, inner_blob: bytes, stamp_cost: int, rounds: int = STAMP_EXPAND_ROUNDS
+    channel_hash: bytes, post: bytes, stamp_cost: int, rounds: int = STAMP_EXPAND_ROUNDS
 ) -> Tuple[bytes, int]:
     """Search for a valid 32-byte channel PoW stamp.
 
@@ -134,7 +140,7 @@ def generate_channel_stamp(
 
     Returns ``(stamp, achieved_value)``.
     """
-    _, workblock = channel_stamp_workblock(channel_hash, inner_blob, rounds)
+    _, workblock = channel_stamp_workblock(channel_hash, post, rounds)
     while True:
         stamp = os.urandom(STAMP_SIZE)
         if stamp_valid(stamp, stamp_cost, workblock):
@@ -143,7 +149,7 @@ def generate_channel_stamp(
 
 def validate_channel_stamp(
     channel_hash: bytes,
-    inner_blob: bytes,
+    post: bytes,
     stamp: bytes,
     stamp_cost: int,
     rounds: int = STAMP_EXPAND_ROUNDS,
@@ -151,5 +157,5 @@ def validate_channel_stamp(
     """Validate a channel PoW stamp against a required cost."""
     if len(stamp) < STAMP_SIZE:
         return False
-    _, workblock = channel_stamp_workblock(channel_hash, inner_blob, rounds)
+    _, workblock = channel_stamp_workblock(channel_hash, post, rounds)
     return stamp_value(workblock, stamp) >= stamp_cost

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rfed"
-version = "0.1.2"
-description = "Python client for RFed (Reticulum Federation) channels"
+version = "0.2.0"
+description = "Python client for RFed (Reticulum Federation) v3 channels"
 readme = "README.md"
 license = { text = "EUPL-1.2" }
 requires-python = ">=3.9"
@@ -25,9 +25,13 @@ dependencies = [
     # LXMF-tail msgpack payload codec.
     "msgpack>=1.0",
     # Reticulum Network Stack: destinations, links, requests, crypto
-    # (pulls in `cryptography`). 1.5.4 pairs with the @reticulum/* 0.8.2
-    # wire protocol (rfed link publishes, pull error codes).
-    "rns>=1.5.4",
+    # (pulls in `cryptography`). 1.6 is the floor: it pairs with the
+    # reference node's stack (rfed.link sessions, link identify) and brings
+    # the 1.6.x stamp defaults (stamped announces, path requests and link
+    # requests, enforced) plus Identity.recall_app_data, which the client
+    # uses to read the node's announce app_data (RFed §2, §4.2). Tested
+    # against 1.6.2.
+    "rns>=1.6",
 ]
 
 [project.urls]

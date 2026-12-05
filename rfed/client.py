@@ -1,221 +1,244 @@
-"""rfed channel client — subscribe, publish, receive, and pull against a rfed
-federation node.
+"""The RFed v3 device side (RFed §2, §3, §4, §10).
 
-Speaks the modern split rfed destinations (``RFed/SPEC.md`` §2), all sharing
-the node's single identity:
+A device has one RFed address, ``rfed.notify`` under its alias, for wakes:
+"light weight notify for light weight use" (§2). It has no inbox and no other
+RFed address. Everything it asks of a node, and everything the node sends it
+while connected, travels on **one link** to the node's ``rfed.link`` (§3): the
+device identifies with Reticulum's link identify, sends ``/hello``, and is then
+served.
 
-  - ``rfed.channel.subscribe`` — ``/rfed/subscribe`` request (caches stamp cost)
-  - ``rfed.channel.unsubscribe`` — ``/rfed/unsubscribe`` request
-  - ``rfed.channel.publish``   — fire-and-forget publish (a single DATA
-    packet, or a Resource over a link for oversized payloads)
-  - ``rfed.channel.pull``      — ``/rfed/pull`` paging (caller-identified)
+    device                                      node
+      | -- link request ------------------------> |
+      | <---------------------------- link proof  |
+      | -- identify (Reticulum's own) ----------> |
+      | -- /hello ------------------------------> |
+      | <-------------------------------- answer  |
 
-Delivery arrives on the client's own inbound ``rfed.delivery`` destination as a
-fanout payload ``[ channel_hash(16) ‖ inner_blob ]``, which is split and fed to
-:func:`rfed.blob.unwrap_channel_message`.
+The stamp cost of a channel post comes from the node's announce (§2, §4.2) —
+app_data ``[name, cost | nil, version 3, backup]`` — as LXMF learns a stamp
+cost: from the announce. A device refused with ``stamp_invalid`` asks the
+network for the node's announce before it stamps another post (§4.2).
+
+The client is blocking: each call opens (or reuses) the link, sends its
+request and waits for the answer. Delivery of posts the node pushes on the
+held link (§3.4) arrives through the ``on_message`` callback; the client's
+``[true]`` answer is the proof of delivery.
+
+Phase 1 scope (mirroring ``@reticulum/rfed`` 0.11): the link, the hello,
+channels end to end, and Forget me. Distros (§5), wakes (§6), backup (§7) and
+propagation fetches (§8) follow in later phases; the hello answer already
+carries their lists.
 
 This module is RNS-transport-dependent: it needs a running
-:class:`RNS.Reticulum` (creating :class:`RNS.Destination` /
-:class:`RNS.Link` requires an initialised transport). Construction itself is
-offline-safe — destinations are created lazily inside each method. The pure
-codec (:mod:`rfed.blob`, :mod:`rfed.channel`, :mod:`rfed.stamp`)
-is testable without a running Reticulum.
+:class:`RNS.Reticulum`. The pure codecs (:mod:`rfed.blob`, :mod:`rfed.channel`,
+:mod:`rfed.stamp`) are testable without one.
 
-Mirrors ``@reticulum/core``'s ``src/rfed/client.js``.
+Mirrors ``@reticulum/rfed``'s ``src/client.js``.
 """
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import msgpack
 import RNS
 
 from rfed.blob import (
-    DecodedChannelMessage,
-    parse_fanout_payload,
+    ChannelPost,
+    DecodedRawMessage,
     unwrap_channel_message,
+    unwrap_raw_channel_message,
     wrap_channel_message,
+    wrap_raw_channel_message,
 )
 from rfed.channel import delivery_hash_for, derive_channel
 from rfed.constants import (
-    CHANNEL_PUBLISH_NAME,
-    CHANNEL_PULL_NAME,
-    CHANNEL_SUBSCRIBE_NAME,
-    CHANNEL_UNSUBSCRIBE_NAME,
-    DELIVERY_NAME,
-    PUBLISH_DATA_MAX,
-    PULL_PATH,
-    SUBSCRIBE_PATH,
-    UNSUBSCRIBE_PATH,
+    HASH_LENGTH,
+    NODE_LINK_NAME,
+    PATH_CHANNEL_DELIVERY,
+    PATH_CHANNEL_PULL,
+    PATH_CHANNEL_PUBLISH,
+    PATH_CHANNEL_SUBSCRIBE,
+    PATH_CHANNEL_UNSUBSCRIBE,
+    PATH_FORGET,
+    PATH_HELLO,
+    PROTOCOL_VERSION,
+    REFUSAL_STAMP_INVALID,
+    STAMP_EXPAND_ROUNDS,
 )
+from rfed.stamp import generate_channel_stamp
 
 __all__ = [
     "RFedClient",
-    "RFedPullError",
-    "SubscribeResult",
+    "RFedRefused",
+    "HelloAnswer",
+    "DecodedPost",
     "PullPage",
-    "PullItem",
+    "AUTO_STAMP",
     "DEFAULT_REQUEST_TIMEOUT",
     "DEFAULT_ESTABLISH_TIMEOUT",
+    "DEFAULT_PATH_TIMEOUT",
 ]
-
-class RFedPullError(Exception):
-    """The rfed node answered a ``/rfed/pull`` request with an error code.
-
-    Error codes are msgpack integers ``≥ 0xF0`` (``0xF0`` ERROR_NO_IDENTITY —
-    the link could not be authenticated, re-identify on a fresh link;
-    ``0xF4`` ERROR_INVALID_DATA — malformed request). Mirrors the numeric
-    error handling of ``@reticulum/rfed`` 0.8.2's ``RFedClient.pull()``.
-    """
-
-
-#: Smallest rfed error code (``ERROR_NO_IDENTITY``).
-_ERROR_CODE_MIN = 0xF0
 
 #: Default request round-trip timeout in seconds.
 DEFAULT_REQUEST_TIMEOUT = 15.0
 #: Default link establishment timeout in seconds.
 DEFAULT_ESTABLISH_TIMEOUT = 15.0
-#: Default path-request wait timeout in seconds. Mirrors rngit's ``PATH_TIMEOUT``
-#: and ``@reticulum/core``'s ``PATH_REQUEST_WAIT_MS`` (7 s): long enough for a
+#: Default path-request wait timeout in seconds. Long enough for a
 #: path-response announce to traverse a few hops, short enough that a one-shot
 #: CLI isn't stuck when no node is reachable.
 DEFAULT_PATH_TIMEOUT = 15.0
 
-
-class SubscribeResult:
-    """A ``/rfed/subscribe`` (or unsubscribe) response."""
-
-    __slots__ = ("ok", "stamp_cost")
-
-    def __init__(self, ok: bool, stamp_cost: Optional[int] = None) -> None:
-        self.ok = ok
-        self.stamp_cost = stamp_cost
-
-    def __repr__(self) -> str:  # pragma: no cover - debug aid
-        return f"SubscribeResult(ok={self.ok}, stamp_cost={self.stamp_cost})"
+#: Sentinel for "make the stamp from the node's announced cost" (§4.2). Pass a
+#: 32-byte stamp to send one explicitly, or ``None`` to send no stamp (worth 0,
+#: accepted wherever the cost less the flexibility is 0 or less, §4.2).
+AUTO_STAMP = object()
 
 
-class PullItem:
-    """One deferred-queue blob entry."""
+class RFedRefused(Exception):
+    """The node answered ``[false, reason]`` (§3.3).
 
-    __slots__ = ("channel_hash", "blob")
+    ``reason`` is the str the node gave: one of the standard refusals
+    (``no_identity``, ``no_hello``, ``invalid``, ``failed``, ``stamp_invalid``,
+    ``too_large``, ``is_distro``, ``not_allowed``, …).
+    """
 
-    def __init__(self, channel_hash: bytes, blob: bytes) -> None:
-        self.channel_hash = bytes(channel_hash)
-        self.blob = bytes(blob)
+    def __init__(self, reason: Any, request: str = "") -> None:
+        self.reason = reason
+        self.request = request
+        label = f"{request}: " if request else ""
+        super().__init__(f"{label}refused: {reason}")
 
 
+@dataclass
+class HelloAnswer:
+    """The decoded hello answer, by position (§3.2)."""
+
+    #: 1  the device's channels here, each with its wake flag.
+    channels: List[Tuple[bytes, bool]] = field(default_factory=list)
+    #: 2  its Distro Addresses here, each with "the node holds this Distro's
+    #:    announce" (§5.2).
+    distros: List[Tuple[bytes, bool]] = field(default_factory=list)
+    #: 3  its relays: wake address, and the bridge it goes through (§6.2).
+    relays: List[Tuple[bytes, Optional[bytes]]] = field(default_factory=list)
+    #: 4  waiting: a channel hash or Distro Address, and how many items are
+    #:    queued for the device (§3.5).
+    waiting: List[Tuple[bytes, int]] = field(default_factory=list)
+    #: 5  LXMF messages held for its Device Address.
+    lxmf_held: int = 0
+    #: 6  a VIP's own stamp cost of a post (``None``: the announced cost
+    #:    applies; 0: no stamp asked) (§3.2, §10).
+    vip_cost: Optional[int] = None
+
+
+@dataclass
+class DecodedPost:
+    """One decoded delivery (pushed on the link, §3.4) or pulled post.
+
+    ``kind`` is ``"lxmf"`` for the LXMF-framed codec (``message`` holds the
+    reconstructed :class:`rfed._lxmf.LxmfMessage`) and ``"raw"`` for
+    application-specific inner formats (``payload`` holds the raw bytes). The
+    RTID codec is client-side framing and survives — posts are opaque ``bin``
+    to the node (§4.2).
+    """
+
+    kind: str
+    channel_name: str
+    channel_hash: bytes
+    sender_identity: Any
+    sender_pub: bytes
+    message: Optional[Any] = None
+    source_hash: Optional[bytes] = None
+    signature_valid: Optional[bool] = None
+    payload: Optional[bytes] = None
+
+
+@dataclass
 class PullPage:
-    """One page of a ``/rfed/pull`` response."""
+    """One page of a ``/channel/pull`` answer (§4.4, §3.5)."""
 
-    __slots__ = ("items", "more_pending")
-
-    def __init__(self, items: List[PullItem], more_pending: bool) -> None:
-        self.items = items
-        self.more_pending = more_pending
-
-
-def _split_name(name: str) -> Tuple[str, Tuple[str, ...]]:
-    """Split a dotted destination name into (app_name, aspects)."""
-    parts = name.split(".")
-    if len(parts) < 2:
-        raise ValueError(f"invalid rfed destination name: {name!r}")
-    return parts[0], tuple(parts[1:])
+    posts: List[bytes]
+    more: bool
 
 
 def _hex(b: bytes) -> str:
     return bytes(b).hex()
 
 
-def _signed_channel_payload(
-    identity: RNS.Identity, channel_hash: bytes
-) -> list:
-    """Build the ``[channel_hash, pubkey, sig]`` subscribe payload.
+class _NodeAnnounceWatcher:
+    """Captures the node's ``rfed.link`` announce app_data (§2, §4.2).
 
-    Signs the channel hash with the subscriber identity. Matches the Rust
-    ``verify_signed_payload`` contract and ``@reticulum/core``'s JS
-    ``signedChannelPayload``.
-
-    Returns the **list** (not pre-packed bytes): RNS's ``Link.request`` msgpack-
-    encodes its ``data`` argument as part of the outer ``[time, path_hash, data]``
-    request envelope, so a pre-packed ``bytes`` payload would arrive at the node
-    as an opaque ``bin`` blob — failing the node's ``Array.isArray(data)`` check
-    in ``_verifySignedPayload`` and silently yielding ``[false, null]`` (no
-    subscription created). Returning the list lets RNS embed it as a nested
-    array, which the node unpacks and verifies.
+    The announced app_data is ``[name, cost | nil, version 3, backup]``: the
+    cost of a post (the cost a device stamps at, §4.2), whether the node takes
+    backup registrations, and the protocol version. Reticulum's
+    :class:`RNS.Identity.recall_app_data` is the documented path for the last
+    heard announce; the handler keeps it current afterwards, including for
+    path-response announces (the ones a device asks for after a
+    ``stamp_invalid``, §4.2).
     """
-    pubkey = identity.get_public_key()
-    sig = identity.sign(bytes(channel_hash))
-    return [bytes(channel_hash), pubkey, sig]
 
+    aspect_filter = NODE_LINK_NAME
+    receive_path_responses = True
 
-def _decode_subscribe_response(response: Any) -> SubscribeResult:
-    """Decode a ``/rfed/subscribe`` response into :class:`SubscribeResult`.
+    def __init__(self, client: "RFedClient") -> None:
+        self._client = client
 
-    Wire form is ``msgpack [bool ok, uint stamp_cost | nil]``; ``0`` and ``nil``
-    both mean stamping is disabled. Legacy nodes reply with a bare boolean.
-    """
-    if isinstance(response, (list, tuple)):
-        ok = response[0] is True if response else False
-        stamp_cost = response[1] if len(response) > 1 else None
-        return SubscribeResult(ok, stamp_cost if stamp_cost else None)
-    return SubscribeResult(response is True, None)
+    # RNS dispatches by the callback's parameter count: exactly these four
+    # named parameters (it calls with keywords on 1.6.x).
+    def received_announce(self, destination_hash, announced_identity, app_data, announce_packet_hash=None) -> None:
+        self._client._apply_node_app_data(destination_hash, app_data)
 
 
 class RFedClient:
-    """A rfed channel client.
+    """The RFed v3 device client (§2, §3, §4).
 
     Parameters
     ----------
     identity:
-        The subscriber's Identity; owns the ``rfed.delivery`` destination that
-        receives fanout.
+        The device's own identity; its ``lxmf.delivery`` hash is the Device
+        Address (§1).
     rns:
-        The Reticulum instance used as the destinations' interface layer (its
-        transport routes packets). A running :class:`RNS.Reticulum` is assumed
-        for all network operations.
+        The Reticulum instance whose transport routes packets. A running
+        :class:`RNS.Reticulum` is assumed for all network operations; the
+        argument is accepted for symmetry with the rest of the package and for
+        future use, and may be ``None`` in tests that fake the transport.
     """
 
-    def __init__(self, identity: RNS.Identity, rns: Any) -> None:
+    def __init__(self, identity: RNS.Identity, rns: Any = None) -> None:
         self.identity = identity
         self.rns = rns
-        #: Cached channel derivations: channel name → derivation entry.
+        #: Cached channel derivations: channel name → derivation entry
+        #: (``identity``, ``channel_hash``, ``delivery_hash``).
         self.channels: Dict[str, Dict[str, Any]] = {}
-        #: Cached advertised stamp costs: hex(channelHash) → cost (or None).
-        self.stamp_costs: Dict[str, Optional[int]] = {}
-        #: The inbound ``rfed.delivery`` destination, once :meth:`listen` is called.
-        self.delivery_dest: Optional[RNS.Destination] = None
-        #: Callback invoked for each decoded fanout message (LXMF path).
-        self.on_message: Optional[Callable[[DecodedChannelMessage], None]] = None
-        #: Callback invoked for each raw fanout delivery (compact inner format
-        #: path); receives ``(channel_name, channel_identity, inner_blob)``.
-        self.on_fanout: Optional[Callable[[str, RNS.Identity, bytes], None]] = None
-        #: The active delivery dispatcher (set by :meth:`listen` / :meth:`listen_raw`).
-        self._dispatch: Optional[Callable[[Dict[str, Any], bytes], None]] = None
+        #: Channels subscribed as raw (non-LXMF); their posts decode via
+        #: :func:`rfed.blob.unwrap_raw_channel_message`.
+        self.raw_channels: set = set()
+        #: The node's announce app_data, once heard: ``[name, cost, 3, backup]``
+        #: (§2).
+        self.node_app_data: Optional[list] = None
+        #: The node hash this client is connected to.
+        self.node_hash: Optional[bytes] = None
+        #: Callback for each decoded delivery (pushed on the link, §3.4).
+        self.on_message: Optional[Callable[[DecodedPost], None]] = None
+        #: The held link (§3.4), once :meth:`connect` has succeeded.
+        self.link: Optional[RNS.Link] = None
+        #: Whether a hello has been answered ``true`` on this link (§3.2).
+        self.hello_done = False
+        self._out_dest: Optional[RNS.Destination] = None
+        self._announce_handler: Optional[_NodeAnnounceWatcher] = None
 
-    # -- channel cache -----------------------------------------------------
+    # -- channel cache ------------------------------------------------------
 
     def channel(self, name: str) -> Dict[str, Any]:
         """A channel's derived identity, channel hash, and delivery hash.
 
-        Public, cached view of :meth:`_channel` for callers that build their
-        own ``inner_blob`` (e.g. Dacar's compact Delta format, §11.1) and send it
-        via :meth:`send_publish`. The returned dict holds ``identity`` (the
-        derived channel :class:`RNS.Identity`), ``channel_hash`` (16 bytes),
-        and ``delivery_hash`` (the channel's ``lxmf.delivery`` hash).
+        Cached view of the derivation, for callers that build their own
+        ``inner_blob`` (e.g. Dacar's compact Delta format, §11.1) and send it
+        via :meth:`publish_raw`.
         """
         return self._channel(name)
-
-    def stamp_cost(self, name: str) -> Optional[int]:
-        """The cached PoW stamp cost advertised by the node for ``name``.
-
-        ``None`` means stamping is disabled (or :meth:`subscribe` has not yet
-        been called for the channel this session).
-        """
-        entry = self._channel(name)
-        return self.stamp_costs.get(_hex(entry["channel_hash"]))
 
     def _channel(self, name: str) -> Dict[str, Any]:
         """Resolve (and cache) a channel's derived identity and hashes."""
@@ -239,42 +262,72 @@ class RFedClient:
                 return {**entry, "name": name}
         return None
 
-    def _node_identity(self, node_hash: bytes) -> RNS.Identity:
-        """Recall the node's shared identity from any of its destination hashes."""
-        identity = RNS.Identity.recall(bytes(node_hash))
-        if identity is None:
-            raise ValueError(
-                f"rfed node identity unknown for {_hex(node_hash)}; "
-                "wait for its announce"
-            )
-        return identity
+    # -- the node's announce (§2) -------------------------------------------
 
-    def _out_destination(self, name: str, node_identity: RNS.Identity) -> RNS.Destination:
-        app, aspects = _split_name(name)
-        return RNS.Destination(node_identity, RNS.Destination.OUT, RNS.Destination.SINGLE, app, *aspects)
+    def stamp_cost(self) -> Optional[int]:
+        """The node's announced stamp cost of a post (§2, §4.2).
 
-    # -- RNS link/request helpers (blocking) -------------------------------
+        ``None`` when not yet heard, or when the node asks none (``nil`` in the
+        announce). A missing stamp is worth 0, so wherever the announced cost
+        less the node's flexibility is 0 or less, no stamp is needed (§4.2).
+        """
+        if not self.node_app_data:
+            return None
+        cost = self.node_app_data[1]
+        return cost if isinstance(cost, int) and not isinstance(cost, bool) else None
 
-    def _ensure_path(
-        self, destination_hash: bytes, *, timeout: float = DEFAULT_PATH_TIMEOUT
-    ) -> None:
-        """Ensure a transport path to ``destination_hash`` before linking/sending.
+    def node_backup(self) -> Optional[bool]:
+        """Whether the node takes backup registrations (§2, §7.1); ``None`` when not yet heard."""
+        if not self.node_app_data:
+            return None
+        return self.node_app_data[3] is True
+
+    def node_name(self) -> Optional[bytes]:
+        """The node's announced display name (§2); ``None`` when not yet heard."""
+        if not self.node_app_data:
+            return None
+        return self.node_app_data[0]
+
+    def _apply_node_app_data(self, node_hash: Any, app_data: Any) -> None:
+        """Decode and keep a v3 announce app_data of this client's node."""
+        if app_data is None or self.node_hash is None:
+            return
+        if _hex(bytes(node_hash)) != _hex(self.node_hash):
+            return
+        try:
+            decoded = msgpack.unpackb(bytes(app_data), raw=False)
+        except Exception:
+            # Not a v3 announce: a device of this standard uses only nodes
+            # that announce 3 (§11.1).
+            return
+        if (
+            isinstance(decoded, list)
+            and len(decoded) >= 4
+            and decoded[2] == PROTOCOL_VERSION
+        ):
+            self.node_app_data = decoded
+
+    def _watch_node_announce(self, node_hash: bytes) -> None:
+        """Watch the node's ``rfed.link`` announce for its app_data (§2)."""
+        if self._announce_handler is None:
+            self._announce_handler = _NodeAnnounceWatcher(self)
+            RNS.Transport.register_announce_handler(self._announce_handler)
+        self.node_hash = bytes(node_hash)
+        self.node_app_data = None
+        # The announce the client is connecting to may already be in the cache.
+        self._apply_node_app_data(node_hash, RNS.Identity.recall_app_data(node_hash))
+
+    # -- RNS link/request helpers (blocking) --------------------------------
+
+    def _ensure_path(self, destination_hash: bytes, *, timeout: float = DEFAULT_PATH_TIMEOUT) -> None:
+        """Ensure a transport path to ``destination_hash`` before linking.
 
         RNS's :class:`RNS.Link` does **not** automatically request a path when
-        none is known (unlike ``@reticulum/core``'s JS ``Link``): a
-        ``LINKREQUEST`` addressed to a destination with no route is broadcast
-        and silently dropped by multi-hop peers, so the link times out. This
-        mirrors rngit's ``connect_server`` (``RNS.Transport.await_path``) and
-        the JS reference's ``_requestAndAwaitPath``: send a ``path?`` request
-        for the *specific* derived channel destination and wait for the node's
-        path-response announce to populate the path table.
-
-        No-op when a path is already known (the destination announced recently).
-        Raises :class:`TimeoutError` if none is found within ``timeout`` — a
-        clearer error than the subsequent link-establishment timeout, and the
-        same wording rngit uses. The rfed node announces every ``rfed.*``
-        destination under one shared identity, so a path request for any of
-        them is answered with that destination's path-response announce.
+        none is known: a LINKREQUEST addressed to a destination with no route
+        is broadcast and silently dropped by multi-hop peers, so the link
+        times out. Raises :class:`TimeoutError` if none is found within
+        ``timeout`` — a clearer error than the subsequent link-establishment
+        timeout.
         """
         if not RNS.Transport.await_path(bytes(destination_hash), timeout=timeout):
             raise TimeoutError(
@@ -282,9 +335,7 @@ class RFedClient:
                 f"within {timeout:.0f}s (is the rfed node announcing and reachable?)"
             )
 
-    def _establish_link(
-        self, destination: RNS.Destination, *, timeout: float = DEFAULT_ESTABLISH_TIMEOUT
-    ) -> RNS.Link:
+    def _establish_link(self, destination: RNS.Destination, *, timeout: float = DEFAULT_ESTABLISH_TIMEOUT) -> RNS.Link:
         """Open an RNS Link to ``destination`` and block until ACTIVE."""
         self._ensure_path(destination.hash)
         ready = threading.Event()
@@ -299,18 +350,12 @@ class RFedClient:
             raise TimeoutError(f"rfed link to {_hex(destination.hash)} not established")
         return result["link"]
 
-    def _request(
-        self,
-        link: RNS.Link,
-        path: str,
-        data: bytes,
-        *,
-        timeout: float = DEFAULT_REQUEST_TIMEOUT,
-        grace: float = 2.0,
-    ) -> Any:
+    def _request(self, link: RNS.Link, path: str, data: Any, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> Any:
         """Send an RNS request on an established link and block for the response.
 
-        Returns the response data, or ``None`` on failure/timeout.
+        Returns the response data, or ``None`` on failure/timeout. RNS already
+        msgpack-unpacks the response into a Python object — the client must
+        decode that object directly, never unpack it again.
         """
         if getattr(link, "status", None) != RNS.Link.ACTIVE:
             return None
@@ -333,280 +378,343 @@ class RFedClient:
         )
         if sent is False:
             return None
-        if not done.wait(timeout + grace):
+        if not done.wait(timeout + 2.0):
             return None
         return box.get("response")
 
-    # -- subscribe / unsubscribe -------------------------------------------
+    @staticmethod
+    def _check(answer: Any, request: str) -> Any:
+        """Decode a standard answer: ``[true, ...]``, or refuse (§3.3)."""
+        if not (isinstance(answer, (list, tuple)) and answer and answer[0] is True):
+            reason = answer[1] if isinstance(answer, (list, tuple)) and len(answer) > 1 else answer
+            raise RFedRefused(reason, request=request)
+        return answer
 
-    def subscribe(
-        self,
-        node_hash: bytes,
-        channel_name: str,
-        *,
-        timeout: float = DEFAULT_REQUEST_TIMEOUT,
-    ) -> SubscribeResult:
-        """Subscribe to a channel on a node and cache the advertised PoW stamp cost.
+    # -- connecting (§3.1) ---------------------------------------------------
 
-        Opens a link to the node's ``rfed.channel.subscribe`` destination,
-        identifies as the subscriber, and sends ``/rfed/subscribe`` with the
-        signed channel hash. Re-subscribing refreshes the cached stamp cost —
-        do this at least once per session and after any publish rejection.
+    def connect(self, node_hash: bytes, *, timeout: float = DEFAULT_PATH_TIMEOUT) -> None:
+        """Open the link to the node's ``rfed.link`` (§3.1).
+
+        LINKREQUEST, proof, and Reticulum's link identify with the device's own
+        identity. Registers the delivery handler the node's pushes arrive on
+        (§3.3) and starts watching the node's announce for its app_data (§2).
+        Does not send the hello — call :meth:`hello`.
         """
-        channel = self._channel(channel_name)
-        node_identity = self._node_identity(node_hash)
-        payload = _signed_channel_payload(self.identity, channel["channel_hash"])
-
-        dest = self._out_destination(CHANNEL_SUBSCRIBE_NAME, node_identity)
+        if self.link is not None and getattr(self.link, "status", None) == RNS.Link.ACTIVE:
+            return
+        node_hash = bytes(node_hash)
+        self._watch_node_announce(node_hash)
+        # A device connects after hearing the announce; when it is in flight,
+        # wait for the path (and with it the identity) it carries.
+        self._ensure_path(node_hash, timeout=timeout)
+        node_identity = RNS.Identity.recall(node_hash)
+        if node_identity is None:
+            raise ValueError(
+                f"rfed node identity unknown for {_hex(node_hash)}; wait for its announce"
+            )
+        dest = RNS.Destination(
+            node_identity, RNS.Destination.OUT, RNS.Destination.SINGLE, "rfed", "link"
+        )
+        # The node's pushes (/channel/delivery, later /lxmf/delivery) arrive on
+        # this link and dispatch against the destination's request handlers
+        # (§3.3). RNS matches an inbound request on an initiated link against
+        # the destination the link was made from, so the handler is registered
+        # before the link is created.
+        dest.register_request_handler(
+            PATH_CHANNEL_DELIVERY, self._handle_delivery_push, allow=RNS.Destination.ALLOW_ALL
+        )
         link = self._establish_link(dest)
+        # §3.1: the device identifies with Reticulum's link identify, using the
+        # identity its Device Address is made from.
         link.identify(self.identity)
-        # RNS already msgpack-unpacks the request response into a Python object
-        # (see RequestReceipt.response_received), so decode it directly — do not
-        # double-unpack with msgpack.unpackb, which would raise on a list.
-        raw = self._request(link, SUBSCRIBE_PATH, payload, timeout=timeout)
-        decoded = _decode_subscribe_response(raw if raw is not None else False)
-        if decoded.ok:
-            self.stamp_costs[_hex(channel["channel_hash"])] = decoded.stamp_cost
-        return decoded
+        link.set_link_closed_callback(self._on_link_closed)
+        self._out_dest = dest
+        self.link = link
 
-    def unsubscribe(
-        self,
-        node_hash: bytes,
-        channel_name: str,
-        *,
-        timeout: float = DEFAULT_REQUEST_TIMEOUT,
-    ) -> SubscribeResult:
-        """Remove a subscription. Same payload shape as :meth:`subscribe`."""
-        channel = self._channel(channel_name)
-        node_identity = self._node_identity(node_hash)
-        payload = _signed_channel_payload(self.identity, channel["channel_hash"])
+    def _on_link_closed(self, link: Any) -> None:
+        """The link is gone: the session starts over (§3.4)."""
+        if link is self.link:
+            self.link = None
+        self.hello_done = False
 
-        dest = self._out_destination(CHANNEL_UNSUBSCRIBE_NAME, node_identity)
-        link = self._establish_link(dest)
-        link.identify(self.identity)
-        # RNS already msgpack-unpacks the request response into a Python object;
-        # decode it directly (mirrors the JS reference's link.request usage).
-        raw = self._request(link, UNSUBSCRIBE_PATH, payload, timeout=timeout)
-        decoded = _decode_subscribe_response(raw if raw is not None else False)
-        return SubscribeResult(ok=decoded.ok)
+    # -- the hello (§3.2) ----------------------------------------------------
 
-    # -- publish -----------------------------------------------------------
+    def hello(self, active: bool = True, since: Optional[int] = None, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> HelloAnswer:
+        """Send the hello (§3.2) and decode the answer.
 
-    def publish(
-        self, node_hash: bytes, channel_name: str, lxm_message: Any
-    ) -> None:
-        """Publish an LXMF message to a channel (fire-and-forget SEND).
+        The device sends nothing else until the hello is answered (§3.1).
+        ``active=False`` keeps the registration silent (the backup
+        registration, §7.1); ``since`` is given with the hello that activates a
+        backup registration (§7.3) and ``None`` at any other time.
+        """
+        if self.link is None:
+            raise RuntimeError("connect() first")
+        answer = self._request(self.link, PATH_HELLO, [active, since], timeout=timeout)
+        checked = self._check(answer, "hello")
+        if not (isinstance(checked, (list, tuple)) and len(checked) == 7):
+            raise RFedRefused("invalid", request="hello")
+        self.hello_done = True
+        return HelloAnswer(
+            channels=list(checked[1] or []),
+            distros=list(checked[2] or []),
+            relays=list(checked[3] or []),
+            waiting=list(checked[4] or []),
+            lxmf_held=checked[5] if isinstance(checked[5], int) else 0,
+            vip_cost=checked[6] if isinstance(checked[6], int) and not isinstance(checked[6], bool) else None,
+        )
 
-        Wraps the LXMF message with the Phase-0 codec using the cached stamp
-        cost (from the last :meth:`subscribe`) and sends it as an encrypted DATA
-        packet to the node's ``rfed.channel.publish`` destination. If no stamp
-        cost is cached, the message is sent without a stamp.
+    def _require_session(self) -> RNS.Link:
+        """The held, hello'd link everything else travels on (§3.1, §3.2)."""
+        if self.link is None:
+            raise RuntimeError("connect() first")
+        if not self.hello_done:
+            raise RuntimeError("hello() first")
+        return self.link
 
-        SEND is fire-and-forget — there is no acceptance response. Call
-        :meth:`subscribe` again to refresh the stamp cost if publishes seem
-        dropped (the node silently rejects under-stamped blobs). Payloads up
-        to :data:`~rfed.constants.PUBLISH_DATA_MAX` go out as a single DATA
-        packet; larger payloads are sent as a Resource over a link to the
-        publish destination (the node accepts both paths). For application-
-        specific inner formats that skip the LXMF envelope (e.g. Dacar's
-        compact Delta format, §11.1), build the ``rfed_payload`` yourself and
-        send it via :meth:`send_publish`.
+    # -- subscribing (§4.1) ---------------------------------------------------
+
+    def subscribe(self, channel_name: str, wake: bool = False, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> bool:
+        """``/channel/subscribe``: make this device a subscriber of the channel
+        at the node, or change its wake flag (§4.1).
+
+        ``wake=True`` means: wake me for a post I could not be given live
+        (§6.1) — only meaningful for devices with relays registered (§6.2).
+        """
+        channel_hash = self._channel(channel_name)["channel_hash"]
+        answer = self._request(
+            self._require_session(), PATH_CHANNEL_SUBSCRIBE, [channel_hash, wake], timeout=timeout
+        )
+        self._check(answer, "subscribe")
+        return True
+
+    def unsubscribe(self, channel_name: str, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> bool:
+        """``/channel/unsubscribe`` (§4.1). ``[true]`` also when there was nothing to end."""
+        channel_hash = self._channel(channel_name)["channel_hash"]
+        answer = self._request(
+            self._require_session(), PATH_CHANNEL_UNSUBSCRIBE, channel_hash, timeout=timeout
+        )
+        self._check(answer, "unsubscribe")
+        self.raw_channels.discard(channel_name)
+        return True
+
+    def subscribe_raw(self, channel_name: str, wake: bool = False, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> bool:
+        """Subscribe and mark the channel raw (non-LXMF): incoming posts decode
+        via the raw path (the wire protocol is identical — posts are opaque to
+        the node, §4.2)."""
+        ok = self.subscribe(channel_name, wake, timeout=timeout)
+        if ok:
+            self.raw_channels.add(channel_name)
+        return ok
+
+    # -- posting (§4.2) -------------------------------------------------------
+
+    def publish(self, channel_name: str, lxm_message: Any, stamp: Any = AUTO_STAMP, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> bool:
+        """``/channel/publish``: post an LXMF message to a channel (§4.2).
+
+        The post is the EC-encrypted RTID envelope alone (posts are opaque
+        ``bin`` to the node). ``stamp``: :data:`AUTO_STAMP` makes the stamp from
+        the node's announced cost (§4.2) when the announced cost is above 0; an
+        explicit 32-byte stamp is sent as given; ``None`` sends no stamp —
+        worth 0, accepted wherever the node asks no more than its flexibility
+        (§4.2).
+
+        A ``stamp_invalid`` refusal asks the network for the node's announce
+        before raising: the cost may have changed (§4.2).
         """
         channel = self._channel(channel_name)
         sender_delivery_hash = delivery_hash_for(self.identity)
-
-        stamp_cost = self.stamp_costs.get(_hex(channel["channel_hash"]))
         wrapped = wrap_channel_message(
             channel_identity=channel["identity"],
             sender_identity=self.identity,
             sender_lxm_delivery_hash=sender_delivery_hash,
             lxm_message=lxm_message,
-            stamp_cost=stamp_cost,
         )
-        self.send_publish(node_hash, wrapped.rfed_payload)
+        return self.publish_post(channel_name, wrapped.inner_blob, stamp=stamp, timeout=timeout)
 
-    def send_publish(self, node_hash: bytes, rfed_payload: bytes) -> bool:
-        """Fire-and-forget SEND of a pre-wrapped ``rfed_payload``.
+    def publish_raw(self, channel_name: str, payload: bytes, stamp: Any = AUTO_STAMP, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> bool:
+        """``/channel/publish`` with a raw (non-LXMF) payload (§4.2).
 
-        The general publish primitive, independent of the inner format:
-        ``rfed_payload`` must already be fully wrapped
-        (``channel_hash ‖ inner_blob ‖ stamp``). Use this for
-        application-specific inner formats that don't use the LXMF
-        message envelope (e.g. Dacar's compact Delta format, §11.1) — build
-        the payload with the application's channel codec and send it here.
-
-        Payloads up to :data:`~rfed.constants.PUBLISH_DATA_MAX` go out as a
-        single fire-and-forget DATA packet. Anything larger would be
-        fragmented into packets the node drops, so it is sent as a Resource
-        over a link to the publish destination instead — the node ingests
-        both paths identically (matching the Rust reference and
-        ``@reticulum/rfed`` 0.8.2).
-
-        SEND is fire-and-forget for the DATA path — there is no acceptance
-        response. The Resource path waits for the transfer to conclude, since
-        the advertisement alone does not deliver the payload. Returns ``True``
-        if the transport accepted the outbound publish (the DATA packet was
-        sent, or the Resource reached ``COMPLETE``), ``False`` otherwise —
-        this is transport acceptance, **not** confirmation that the node
-        stored the blob (an under-stamped blob is still silently dropped by
-        the node).
-        """
-        node_identity = self._node_identity(node_hash)
-        dest = self._out_destination(CHANNEL_PUBLISH_NAME, node_identity)
-        payload = bytes(rfed_payload)
-        if len(payload) > PUBLISH_DATA_MAX:
-            return self._send_publish_resource(dest, payload)
-        # Ensure path to destination before sending.
-        self._ensure_path(dest.hash)
-        receipt = RNS.Packet(dest, payload).send()
-        return receipt is not False
-
-    def _send_publish_resource(self, destination: RNS.Destination, payload: bytes) -> bool:
-        """Send an oversized publish as a Resource over a link.
-
-        Opens a link to the publish destination (which the node accepts for
-        exactly this purpose), advertises the payload as an
-        :class:`RNS.Resource`, and waits for the transfer to conclude.
-        Returns ``True`` iff the Resource reached ``COMPLETE``.
-        """
-        link = self._establish_link(destination)
-        done = threading.Event()
-        result: Dict[str, Any] = {}
-
-        def on_concluded(resource: Any) -> None:
-            result["status"] = getattr(resource, "status", None)
-            done.set()
-
-        RNS.Resource(payload, link, callback=on_concluded)
-        if not done.wait(DEFAULT_REQUEST_TIMEOUT):
-            return False
-        return result.get("status") == RNS.Resource.COMPLETE
-
-    # -- pull --------------------------------------------------------------
-
-    def pull(
-        self,
-        node_hash: bytes,
-        channel_name: str,
-        *,
-        timeout: float = DEFAULT_REQUEST_TIMEOUT,
-    ) -> PullPage:
-        """Pull one page of pending blobs for a channel (user-initiated paging).
-
-        Opens an identified link to ``rfed.channel.pull`` and sends
-        ``/rfed/pull`` with the channel hash. The response is
-        ``[[[channel_hash, blob], …], more_pending]``; repeat while
-        ``more_pending`` is ``True`` to drain the queue.
-
-        A numeric response ``≥ 0xF0`` is a node error code (``0xF0``
-        ERROR_NO_IDENTITY — the link was not authenticated;
-        ``0xF4`` ERROR_INVALID_DATA). This raises :class:`RFedPullError` so
-        the caller can re-identify on a fresh link, instead of mistaking the
-        refusal for an empty deferred queue. Mirrors ``@reticulum/rfed``
-        0.8.2's ``RFedClient.pull()``.
-
-        :raises RFedPullError: when the node answers with an error code.
+        The RTID prelude carries the sender key; no LXMF envelope. The
+        application payload is self-describing and self-authenticating.
         """
         channel = self._channel(channel_name)
-        node_identity = self._node_identity(node_hash)
+        wrapped = wrap_raw_channel_message(
+            channel_identity=channel["identity"],
+            sender_identity=self.identity,
+            payload=payload,
+        )
+        return self.publish_post(channel_name, wrapped.inner_blob, stamp=stamp, timeout=timeout)
 
-        dest = self._out_destination(CHANNEL_PULL_NAME, node_identity)
-        link = self._establish_link(dest)
-        link.identify(self.identity)
-        # RNS already msgpack-unpacks the request response into a Python object;
-        # ``raw`` is the decoded ``[[[channel_hash, blob], ...], more_pending]``
-        # structure (or None on failure), not raw bytes.
-        raw = self._request(link, PULL_PATH, bytes(channel["channel_hash"]), timeout=timeout)
-        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= _ERROR_CODE_MIN:
-            raise RFedPullError(f"rfed pull error code 0x{raw:02x}")
-        if not isinstance(raw, (list, tuple)) or len(raw) < 2:
-            return PullPage([], False)
-        pairs = raw[0]
-        more_pending = raw[1] is True
-        items = [
-            PullItem(channel_hash=pair[0], blob=pair[1])
-            for pair in (pairs if isinstance(pairs, (list, tuple)) else [])
-        ]
-        return PullPage(items=items, more_pending=more_pending)
+    def publish_post(self, channel_name: str, post: bytes, stamp: Any = AUTO_STAMP, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> bool:
+        """Send one already-framed post with its stamp (§4.2).
 
-    # -- listen (inbound fanout) -------------------------------------------
-
-    def listen(
-        self, on_message: Callable[[DecodedChannelMessage], None]
-    ) -> bytes:
-        """Start listening for live fanout deliveries on ``rfed.delivery``.
-
-        Creates and announces the inbound ``rfed.delivery`` destination. Each
-        incoming fanout payload ``[ channel_hash ‖ inner_blob ]`` is matched to a
-        subscribed channel, EC-decrypted, LXMF-decoded, and passed to
-        ``on_message`` along with the verified LXMF message. Returns the
-        ``rfed.delivery`` destination hash.
-
-        For application-specific inner formats that don't use the LXMF
-        envelope (e.g. Dacar's compact Delta format, §11.1), use
-        :meth:`listen_raw` instead.
+        The post is the content; the stamp is made and checked with LXMF's own
+        stamper over ``channel (16) followed by post`` (§4.2). Use this for
+        application-specific inner formats built through
+        :func:`rfed.blob.wrap_raw_channel_message` or the caller's own codec.
         """
-        self.on_message = on_message
-        self.on_fanout = None
-        self._dispatch = self._dispatch_lxmf
-        return self._start_delivery()
+        link = self._require_session()
+        channel = self._channel(channel_name)
+        if stamp is AUTO_STAMP:
+            # Auto-stamp: the device stamps at the announced cost (§4.2).
+            cost = self.stamp_cost()
+            if cost is not None and cost > 0:
+                stamp = generate_channel_stamp(
+                    channel["channel_hash"], post, cost, STAMP_EXPAND_ROUNDS
+                )[0]
+            else:
+                stamp = None
+        answer = self._request(
+            link,
+            PATH_CHANNEL_PUBLISH,
+            [channel["channel_hash"], bytes(post), stamp],
+            timeout=timeout,
+        )
+        try:
+            self._check(answer, "publish")
+        except RFedRefused as refused:
+            if refused.reason == REFUSAL_STAMP_INVALID:
+                # The cost may have changed: ask the network for the announce
+                # (§4.2). The next stamp is made from the newer cost.
+                RNS.Transport.request_path(self.node_hash)
+            raise
+        return True
 
-    def listen_raw(
-        self, on_fanout: Callable[[str, RNS.Identity, bytes], None]
-    ) -> bytes:
-        """Start listening for raw fanout deliveries (no LXMF decode).
+    # -- pulling (§4.4, §3.5) -------------------------------------------------
 
-        Like :meth:`listen`, but the ``inner_blob`` is handed to ``on_fanout``
-        **undecoded** — ``on_fanout(channel_name, channel_identity, inner_blob)``
-        performs the application-specific decrypt/decode (e.g. unwrapping
-        Dacar's compact Delta format). Use this when the channel carries a
-        non-LXMF inner format. Returns the ``rfed.delivery`` destination hash.
+    def pull(self, channel_name: str, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> PullPage:
+        """``/channel/pull``: one page of this device's queued posts for the
+        channel. Repeat while ``more`` is true (§3.5).
+
+        A page that holds anything rides a Reticulum Resource (§3.5); RNS
+        reassembles it before the answer reaches the caller. The caller need
+        not be subscribed any longer (§4.4).
         """
-        self.on_fanout = on_fanout
-        self.on_message = None
-        self._dispatch = self._dispatch_raw
-        return self._start_delivery()
+        channel_hash = self._channel(channel_name)["channel_hash"]
+        answer = self._request(
+            self._require_session(), PATH_CHANNEL_PULL, channel_hash, timeout=timeout
+        )
+        checked = self._check(answer, "pull")
+        posts = [bytes(post) for post in (checked[1] or [])]
+        return PullPage(posts=posts, more=checked[2] is True)
 
-    def _start_delivery(self) -> bytes:
-        """Create/announce the inbound ``rfed.delivery`` destination once."""
-        if self.delivery_dest is None:
-            dest = RNS.Destination(
-                self.identity,
-                RNS.Destination.IN,
-                RNS.Destination.SINGLE,
-                *_split_name(DELIVERY_NAME),
+    def pull_all(self, channel_name: str, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> int:
+        """Pull and decode every queued post of a channel, until the queue is
+        empty. Returns the number of posts decoded."""
+        total = 0
+        while True:
+            page = self.pull(channel_name, timeout=timeout)
+            for post in page.posts:
+                self._decode_post(channel_name, post)
+                total += 1
+            if not page.more:
+                break
+        return total
+
+    # -- forget me (§3.6) -----------------------------------------------------
+
+    def forget(self, *, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> bool:
+        """``/forget``: ends everything this device has registered at the node,
+        at once. Nothing that waits is deleted (§3.6)."""
+        link = self.link
+        if link is None:
+            raise RuntimeError("connect() first")
+        answer = self._request(link, PATH_FORGET, None, timeout=timeout)
+        self.hello_done = False
+        self._check(answer, "forget")
+        return True
+
+    # -- live delivery (§3.4) -------------------------------------------------
+
+    def _handle_delivery_push(self, path: str, data: Any, request_id: Any, link_id: Any, remote_identity: Any, requested_at: Any) -> list:
+        """A push the node sent on the held link (§3.4, §3.3).
+
+        The device's ``[true]`` is the proof of delivery. Anything else means
+        the item was not delivered, and the node goes on as if the device held
+        no link. The device refuses with the node's own reasons: ``failed``
+        when it cannot keep the item, ``invalid`` when the data is not what
+        this standard describes (§3.4).
+        """
+        if not (isinstance(data, (list, tuple)) and len(data) == 2):
+            return [False, "invalid"]
+        channel_hash, post = data
+        if not (
+            isinstance(channel_hash, (bytes, bytearray))
+            and len(channel_hash) == HASH_LENGTH
+            and isinstance(post, (bytes, bytearray))
+        ):
+            return [False, "invalid"]
+        channel = self._channel_by_hash(bytes(channel_hash))
+        if channel is None:
+            # A channel we are not subscribed to (an entry left from a
+            # subscription that ended, §3.2). Keep nothing.
+            return [False, "failed"]
+        try:
+            self._decode_post(channel["name"], bytes(post))
+            return [True]
+        except Exception:
+            return [False, "failed"]
+
+    def _decode_post(self, channel_name: str, post: bytes) -> None:
+        """Decode one post with the channel's codec and hand it to ``on_message``."""
+        channel = self.channels.get(channel_name)
+        if channel is None:
+            return
+        channel_hash = channel["channel_hash"]
+        callback = self.on_message
+        if channel_name in self.raw_channels:
+            decoded: DecodedRawMessage = unwrap_raw_channel_message(
+                inner_blob=post, channel_identity=channel["identity"]
             )
-            dest.set_packet_callback(self._handle_delivery)
-            self.delivery_dest = dest
-        self.delivery_dest.announce()
-        return self.delivery_dest.hash
-
-    def _dispatch_lxmf(self, channel: Dict[str, Any], inner_blob: bytes) -> None:
+            if callback is not None:
+                callback(
+                    DecodedPost(
+                        kind="raw",
+                        channel_name=channel_name,
+                        channel_hash=channel_hash,
+                        sender_identity=decoded.sender_identity,
+                        sender_pub=decoded.sender_pub,
+                        payload=decoded.payload,
+                    )
+                )
+            return
         decoded = unwrap_channel_message(
-            inner_blob=inner_blob,
+            inner_blob=post,
             channel_identity=channel["identity"],
             channel_delivery_hash=channel["delivery_hash"],
         )
-        if self.on_message:
-            self.on_message(decoded)
+        if callback is not None:
+            callback(
+                DecodedPost(
+                    kind="lxmf",
+                    channel_name=channel_name,
+                    channel_hash=channel_hash,
+                    sender_identity=decoded.sender_identity,
+                    sender_pub=decoded.sender_pub,
+                    message=decoded.message,
+                    source_hash=decoded.source_hash,
+                    signature_valid=decoded.signature_valid,
+                )
+            )
 
-    def _dispatch_raw(self, channel: Dict[str, Any], inner_blob: bytes) -> None:
-        if self.on_fanout:
-            self.on_fanout(channel["name"], channel["identity"], inner_blob)
+    # -- closing --------------------------------------------------------------
 
-    def _handle_delivery(self, data: bytes, packet: Any) -> None:
-        """Split a fanout delivery plaintext and dispatch it.
-
-        A foreign/unparsable fanout packet is dropped, not fatal.
-        """
-        try:
-            channel_hash, inner_blob = parse_fanout_payload(bytes(data))
-            channel = self._channel_by_hash(channel_hash)
-            if channel is None:
-                return  # not subscribed to this channel
-            dispatch = self._dispatch
-            if dispatch is not None:
-                dispatch(channel, inner_blob)
-        except Exception:
-            # A foreign/unparsable fanout packet is dropped, not fatal.
-            pass
+    def close(self) -> None:
+        """Close the link. A device whose registration has nothing in it ends
+        at the node (§3.6, §10)."""
+        if self._announce_handler is not None:
+            try:
+                RNS.Transport.deregister_announce_handler(self._announce_handler)
+            except Exception:
+                pass
+            self._announce_handler = None
+        self.hello_done = False
+        self.node_hash = None
+        self.node_app_data = None
+        if self.link is not None:
+            try:
+                self.link.teardown()
+            except Exception:
+                pass
+            self.link = None
+        self._out_dest = None

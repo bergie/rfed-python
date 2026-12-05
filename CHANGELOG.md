@@ -8,18 +8,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- `unwrap_channel_message` now enforces the channel prelude **key binding**
-  (``RFed/SPEC.md``, introduced upstream 2026-09-27): the prelude sender key's
-  own ``lxmf.delivery`` destination hash must equal the ``source_hash`` taken
-  verbatim from the LXMF tail, checked **before** the key is remembered via
-  ``RNS.Identity.remember``; a mismatching post is rejected (``ValueError``)
-  and nothing is cached. Previously the prelude key was remembered
-  unconditionally — anyone who knows the channel name (the channel private key
-  is derived from it) could overwrite a contact's cached key by posting with a
-  claimed ``source_hash``. Added ``tests/test_rfed_blob.py`` covering the
-  binding rejection (nothing remembered), a self-consistent forgery that
-  passes the binding but fails the signature check, and the existing
-  round-trip/decryption/magic rejections.
+- **Port to the RFed standard, version 3** (`RFed/spec/RFed.md` in the
+  reference repository — the standard of the new-version node), mirroring
+  `@reticulum/rfed` 0.11 Phase 1: one link per node instead of the split
+  destinations. `RFedClient` now speaks §2, §3 and §4: `connect(node_hash)`
+  opens the link to the node's `rfed.link` and identifies with Reticulum's
+  link identify; `hello(active, since)` opens the session and decodes the
+  six-list answer (channels, Distros, relays, waiting, LXMF held, VIP cost);
+  `subscribe`/`unsubscribe`/`subscribe_raw` carry the wake flag (`[channel,
+  wake]`, §4.1); `publish`/`publish_raw`/`publish_post` send `/channel/publish`
+  `[channel, post, stamp]` (§4.2) and answer `[true]` — no more fire-and-forget
+  DATA packets, so an under-stamped post is refused with a reason instead of
+  dropped; `pull`/`pull_all` read `[true, [post, …], more]` pages (§3.5, §4.4);
+  `forget()` ends every registration (§3.6). The node's pushes
+  (`/channel/delivery`, §3.4) arrive on the held link and dispatch to the
+  `on_message` callback as `DecodedPost` records; the client's `[true]` is the
+  proof of delivery, refusals use the node's own reasons (`failed`,
+  `invalid`).
+- **The stamp cost now comes from the node's announce** (§2, §4.2):
+  app_data `[name, cost | nil, version 3, backup]`, captured via the announce
+  handler and RNS 1.6's `Identity.recall_app_data` when available. The v1
+  per-channel `/rfed/subscribe` cost cache is gone. `stamp_cost()` reads the
+  announced cost, `node_backup()` the backup flag. A publish refused with
+  `stamp_invalid` asks the network for the node's announce before raising
+  (§4.2). A missing stamp is worth 0, so no stamp is made where the announced
+  cost is 0 or absent (§4.2).
+- **Removed the v1 wire surface** (breaking): the split destinations
+  (`rfed.channel.*`, `rfed.delivery`), the signed-subscribe payload, the
+  fanout payload framing (`channel_hash ‖ inner_blob ‖ stamp`), the pull
+  error codes `0xF0`/`0xF4` (`RFedPullError`, `SubscribeResult`,
+  `PullItem.channel_hash`, `PUBLISH_DATA_MAX`) and the `listen()`/`listen_raw()`
+  inbound `rfed.delivery` destination — live delivery now rides the held
+  link (§3.4). `rfed.blob` wraps the post as the `inner_blob` alone (`ChannelPost`,
+  no stamp framing) and adds `wrap_raw_channel_message`/`unwrap_raw_channel_message`;
+  `rfed.stamp`'s material is unchanged (`channel ‖ post`) and the id is now
+  exposed as `post_id` (§4.2: first 16 bytes of SHA-256(channel ‖ post), the
+  same at every node).
+- **RNS floor raised to 1.6** (tested with 1.6.2): the v3 client pairs with
+  the reference node's stack — the 1.6.x stamp defaults (stamped announces,
+  path requests and link requests, enforced) and
+  `RNS.Identity.recall_app_data` (the documented path for the node's announce
+  app_data, §2), which the client now calls unconditionally.
+- **Breaking for Dacar**: the `dacar.transport.rfed_sync`/`rfed_compact`
+  adapters still speak v1 and need a port to this API (compact Deltas ride
+  `publish_raw`; the §11.1 fanout callback becomes `on_message`).
 
 ## [0.1.2] - 2026-09-28
 
