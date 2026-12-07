@@ -1,5 +1,7 @@
 # rfed-python
 
+**Note:** [RFEd upstream](https://github.com/jrl290/RFed) now includes Python support, and so this repository is archived
+
 Python client for **[RFed (Reticulum Federation)](https://github.com/jrl290/RFed)**
 — publish/subscribe channels over [Reticulum](https://github.com/markqvist/Reticulum),
 speaking the RFed standard, **version 3** (`RFed/spec/RFed.md`, the standard of
